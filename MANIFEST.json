@@ -1,7 +1,7 @@
 {
  "package_version": "1.8",
  "registry_version": "1.8.0",
- "source_id": "e6330b4568e8f4c5e5fad6f2620dfdabd1fb3787dffb7310810ef42eaf8d2aea",
+ "source_id": "5a5a5b30d94167db6b606cc2d1f1e4e7e79983090bc8d11d8b28261414a23371",
  "file_count": 279,
  "files": {
   ".dockerignore": "51acffa125b3d041889f51bdfe771d46303571b7407c6cc29621dbc9d2c1ce38",
@@ -172,7 +172,7 @@
   "reports/v16_repro_before_fix.txt": "a24d302262e267994d409fdafdfe59635de5436c39dd1d1500dacf67e0342d39",
   "reports/v17_repro_before_fix.txt": "ddb262effc6406f9f9ad502059eea97b0dd7d82420c3bff125c7b05d5ac56744",
   "reports/validation_report.txt": "19565aca7fee54a1ad02dfee62af36c78e14c5bad794fe4141073742532ff781",
-  "requirements-ci.txt": "a2cf310cbdd69b5d2983b04d9e71ba958fd7e3af699d4d5860871e12be8259a3",
+  "requirements-ci.txt": "1e51845ec22ce718ec78a49e57271d3a85bcb8767307cdf24b5cfc27c926c700",
   "requirements-service.txt": "a8bf3143b468a13714c8c650a1775d21f526f3c60d1475687f58f39681d52a3b",
   "runtime/agent_call.schema.json": "148de63d58e140423b2502bd9d376b142fba4963cf37376f51edbed7f991ccf4",
   "runtime/agent_calls.example.jsonl": "b380519aafd3acb66191f1a5ae981260b8dc3ed4ab1b91d6810033fb1d88d5c3",

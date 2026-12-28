@@ -62,7 +62,7 @@ def main():
     a = ap.parse_args()
     repo = Path(a.repo).resolve()
     changed = changed_files(a.base, repo)
-    gate = [f for f in changed if f.startswith(GATE_PATHS) and "__pycache__" not in f]
+    gate = [f for f in changed if f.startswith(GATE_PATHS)]
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if not gate:
         print("gate guard: no gate path changed")
@@ -73,7 +73,8 @@ def main():
     print("\n".join(report))
     tmp = Path(tempfile.mkdtemp(prefix="gate-"))
     try:
-        shutil.copytree(repo, tmp / "tree", ignore=shutil.ignore_patterns(".git"))
+        # without __pycache__: a compiled file the change commits would run in place of a base checker's module
+        shutil.copytree(repo, tmp / "tree", ignore=shutil.ignore_patterns(".git", "__pycache__"))
         tree = tmp / "tree"
         failed = []
         mp = manifest_problems(tree)

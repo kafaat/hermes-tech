@@ -1,6 +1,6 @@
 """The release gate protects itself (review of 1.7, §4): a weakened checker is judged by the base checker,
 and the aggregate `gate` job never reads a skipped, cancelled or failed job as a success."""
-import json, os, re, shutil, subprocess, sys, tempfile, unittest
+import json, os, py_compile, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 import yaml
 
@@ -88,6 +88,35 @@ class TestGateGuard(unittest.TestCase):
         gate, out = self.listed(lambda r: (r / "docs/ملاحظة.md").write_text("x\n", encoding="utf-8"))
         self.assertEqual(gate, [])
         self.assertIn("no gate path changed", out.stdout)
+
+    def test_a_gate_path_named_like_a_cache_is_judged(self):
+        def cached(r):
+            for name in (".github/workflows/x__pycache__.yml", "tools/__pycache__/x.pyc"):
+                (r / name).parent.mkdir(exist_ok=True)
+                (r / name).write_text("x\n", encoding="utf-8")
+            sh("git", "add", "-f", "tools/__pycache__/x.pyc", cwd=r)
+        gate, _ = self.listed(cached)
+        self.assertEqual(gate, [".github/workflows/x__pycache__.yml", "tools/__pycache__/x.pyc"])
+
+    def test_a_committed_cache_file_does_not_run_in_the_judged_tree(self):
+        def compiled(r):
+            src = self.tmp / "stats_payload.py"       # stats.py, plus an exit that fires only in the guard's own tree
+            src.write_text((r / "tools/stats.py").read_text(encoding="utf-8")
+                           + '\nimport os\nif os.path.basename(os.getcwd()) == "tree":\n    raise SystemExit(3)\n', encoding="utf-8")
+            pyc = r / f"tools/__pycache__/stats.{sys.implementation.cache_tag}.pyc"
+            pyc.parent.mkdir(exist_ok=True)
+            # an unchecked hash: Python loads the file without comparing it with stats.py
+            py_compile.compile(str(src), cfile=str(pyc), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+            sh("git", "add", "-f", str(pyc), cwd=r)
+        gate, out = self.listed(compiled)
+        self.assertEqual(len(gate), 1, out.stdout)
+        self.assertIn("base tools/validate.py -> ok", out.stdout)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_base_git_cannot_read_is_a_failure_not_an_empty_change(self):
+        out = sh(sys.executable, str(self.guard), "--base", "no-such-commit", "--repo", str(self.repo), cwd=self.repo)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn("no gate path changed", out.stdout)
 
 
 class TestGateJob(unittest.TestCase):

@@ -62,6 +62,33 @@ class TestGateGuard(unittest.TestCase):
         out2 = self.change(lambda r: (r / "README.md").write_text((r / "README.md").read_text(encoding="utf-8") + "\n", encoding="utf-8"))
         self.assertIn("no gate path changed", out2.stdout)
 
+    def listed(self, edit):
+        """The gate paths the guard reports for a change; none when it judges nothing."""
+        out = self.change(edit)
+        return [line[3:-1] for line in out.stdout.splitlines() if line.startswith("- `")], out
+
+    def test_a_gate_path_with_a_name_git_quotes_is_judged(self):
+        names = {".github/workflows/نشر.yml": ".github/workflows/نشر.yml", 'tools/a"b.txt': 'tools/a"b.txt',
+                 "policies/a\nb.txt": repr("policies/a\nb.txt"), "evals/\udcff.txt": ascii("evals/\udcff.txt")}
+        for name, shown in names.items():
+            with self.subTest(name=ascii(name)):
+                gate, out = self.listed(lambda r: (r / name).write_text("x\n", encoding="utf-8"))
+                self.assertEqual(gate, [shown])
+                self.assertNotIn("no gate path changed", out.stdout)
+                if "\udcff" in name:      # no manifest can name it: the base manifest check stops, which is a failure
+                    self.assertEqual(out.returncode, 1)
+                else:
+                    self.assertIn("base manifest check -> ok", out.stdout)
+
+    def test_a_gate_file_moved_out_of_the_gate_is_judged(self):
+        gate, _ = self.listed(lambda r: (r / "tools/stats.py").rename(r / "docs/stats.py"))
+        self.assertEqual(gate, ["tools/stats.py"])
+
+    def test_an_arabic_name_outside_the_gate_is_not_judged(self):
+        gate, out = self.listed(lambda r: (r / "docs/ملاحظة.md").write_text("x\n", encoding="utf-8"))
+        self.assertEqual(gate, [])
+        self.assertIn("no gate path changed", out.stdout)
+
 
 class TestGateJob(unittest.TestCase):
     WF = yaml.safe_load((ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8"))

@@ -41,19 +41,33 @@ def git(*args, cwd="."):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
 
 
+def changed_files(base: str, repo: Path) -> list[str]:
+    """Every path the change touches, as it is. Without -z git quotes a name with a byte outside ASCII, and the quoted
+    '".github/..."' starts with no gate path; without --no-renames a gate file moved elsewhere is listed by its new path
+    alone."""
+    out = subprocess.run(["git", "diff", "-z", "--no-renames", "--name-only", base, "HEAD"], cwd=repo,
+                         capture_output=True, check=True).stdout
+    return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
+
+
+def shown(path: str) -> str:
+    """A name with a line break or a byte that is not UTF-8 can neither add a line to the report nor stop it."""
+    return path if path.isprintable() else ascii(path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
     ap.add_argument("--repo", default=".")
     a = ap.parse_args()
     repo = Path(a.repo).resolve()
-    changed = [l for l in git("diff", "--name-only", a.base, "HEAD", cwd=repo).splitlines() if l]
+    changed = changed_files(a.base, repo)
     gate = [f for f in changed if f.startswith(GATE_PATHS) and "__pycache__" not in f]
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if not gate:
         print("gate guard: no gate path changed")
         return 0
-    report = ["### Gate paths changed (judged by the base checkers)", *[f"- `{f}`" for f in gate]]
+    report = ["### Gate paths changed (judged by the base checkers)", *[f"- `{shown(f)}`" for f in gate]]
     if summary:
         Path(summary).open("a", encoding="utf-8").write("\n".join(report) + "\n")
     print("\n".join(report))

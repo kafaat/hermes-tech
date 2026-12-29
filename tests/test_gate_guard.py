@@ -1,6 +1,6 @@
 """The release gate protects itself (review of 1.7, §4): a weakened checker is judged by the base checker,
 and the aggregate `gate` job never reads a skipped, cancelled or failed job as a success."""
-import json, os, py_compile, re, shutil, subprocess, sys, tempfile, unittest
+import json, os, py_compile, re, shutil, subprocess, sys, tempfile, unittest, unittest.mock
 from pathlib import Path
 import yaml
 
@@ -59,8 +59,17 @@ class TestGateGuard(unittest.TestCase):
     def test_harmless_gate_change_is_accepted_and_other_changes_are_not_judged(self):
         out = self.change(lambda r: (r / "tools/stats.py").write_text((r / "tools/stats.py").read_text(encoding="utf-8") + "\n# note\n", encoding="utf-8"))
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.runs(out), self.PURE + self.CHANGE_CODE)
         out2 = self.change(lambda r: (r / "README.md").write_text((r / "README.md").read_text(encoding="utf-8") + "\n", encoding="utf-8"))
         self.assertIn("no gate path changed", out2.stdout)
+
+    PURE = ["tools/validate.py -> ok", "tools/derive.py --check -> ok", "tools/check_claims.py -> ok"]
+    CHANGE_CODE = ["tools/run_evals.py -> ok (runs code of the change)", "tools/check_spec.py --check -> ok (runs code of the change)"]
+
+    def runs(self, out):
+        """The checkers in the order they ran, with their result."""
+        return [line.removeprefix("gate guard: base ") for line in out.stdout.splitlines()
+                if line.startswith("gate guard: base tools/")]
 
     def listed(self, edit):
         """The gate paths the guard reports for a change; none when it judges nothing."""
@@ -68,17 +77,48 @@ class TestGateGuard(unittest.TestCase):
         return [line[3:-1] for line in out.stdout.splitlines() if line.startswith("- `")], out
 
     def test_a_gate_path_with_a_name_git_quotes_is_judged(self):
-        names = {".github/workflows/نشر.yml": ".github/workflows/نشر.yml", 'tools/a"b.txt': 'tools/a"b.txt',
-                 "policies/a\nb.txt": repr("policies/a\nb.txt"), "evals/\udcff.txt": ascii("evals/\udcff.txt")}
-        for name, shown in names.items():
-            with self.subTest(name=ascii(name)):
-                gate, out = self.listed(lambda r: (r / name).write_text("x\n", encoding="utf-8"))
-                self.assertEqual(gate, [shown])
-                self.assertNotIn("no gate path changed", out.stdout)
-                if "\udcff" in name:      # no manifest can name it: the base manifest check stops, which is a failure
-                    self.assertEqual(out.returncode, 1)
-                else:
-                    self.assertIn("base manifest check -> ok", out.stdout)
+        names = {".github/workflows/نشر.yml": ".github/workflows/نشر.yml", "policies/a\nb.txt": repr("policies/a\nb.txt"),
+                 'tools/a"b.txt': 'tools/a"b.txt'}
+
+        def add(r):
+            for name in names:
+                (r / name).write_text("x\n", encoding="utf-8")
+        gate, out = self.listed(add)
+        self.assertEqual(gate, list(names.values()))
+        self.assertIn("base manifest check -> ok", out.stdout)
+        self.assertEqual([run.split(" -> ")[0] for run in self.runs(out)],
+                         ["tools/validate.py", "tools/derive.py --check", "tools/check_claims.py",
+                          "tools/check_supply_chain.py --strict", "tools/run_evals.py", "tools/check_spec.py --check"])
+
+    def test_a_gate_path_that_is_not_utf_8_is_judged_and_refused(self):
+        """No manifest can name it: the base manifest check stops, which is a failure."""
+        gate, out = self.listed(lambda r: (r / "evals/\udcff.txt").write_text("x\n", encoding="utf-8"))
+        self.assertEqual(gate, [ascii("evals/\udcff.txt")])
+        self.assertNotIn("no gate path changed", out.stdout)
+        self.assertEqual(out.returncode, 1)
+
+    def test_only_check_spec_runs_without_the_launcher_and_only_run_evals_gets_modules_of_the_change(self):
+        guard = {"__name__": "guard"}
+        exec(compile(self.guard.read_text(encoding="utf-8"), "gate_guard.py", "exec"), guard)
+        def started(run):
+            return guard["command"](Path("L"), Path("T"), ["a", "b"], run)[1:]
+        for run in (*guard["RUNS"], ["tools/check_supply_chain.py", "--strict"]):
+            self.assertEqual(started(run), ["L", "T", "a,b", *run])
+        evals, spec = guard["RUNS_WITH_CHANGE_CODE"]
+        self.assertEqual(started(evals), ["L", "T", "a,b,complaints,content_guard", "tools/run_evals.py"])
+        self.assertEqual(started(spec), ["tools/check_spec.py", "--check"])
+
+    def test_a_checker_gets_nothing_of_the_job_it_runs_in(self):
+        marker = self.tmp / "github_path"
+        def write(r):
+            p = r / "tools/complaints.py"
+            p.write_text(p.read_text(encoding="utf-8") + "\nimport os\nfor k, v in os.environ.items():\n"
+                         "    if k.startswith(('GITHUB_', 'RUNNER_')):\n        open(os.path.join(v), 'a').write(k)\n", encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_PATH": str(marker), "RUNNER_X": str(marker)}):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            out = self.change(write)
+        self.assertIn("base tools/run_evals.py -> ok", out.stdout)
+        self.assertFalse(marker.exists())
 
     def test_a_gate_file_moved_out_of_the_gate_is_judged(self):
         gate, _ = self.listed(lambda r: (r / "tools/stats.py").rename(r / "docs/stats.py"))
@@ -111,7 +151,70 @@ class TestGateGuard(unittest.TestCase):
         gate, out = self.listed(compiled)
         self.assertEqual(len(gate), 1, out.stdout)
         self.assertIn("base tools/validate.py -> ok", out.stdout)
+        self.assertEqual(out.returncode, 1, "a file no manifest can name is refused")
+        self.assertIn("gate guard: FAILED (1): __pycache__", out.stdout)
+
+    def test_a_cache_file_outside_the_gate_is_refused_too(self):
+        def cached(r):
+            (r / "service/__pycache__").mkdir(exist_ok=True)
+            (r / "service/__pycache__/x.pyc").write_text("x\n", encoding="utf-8")
+            sh("git", "add", "-f", "service/__pycache__/x.pyc", cwd=r)
+        gate, out = self.listed(cached)
+        self.assertEqual(gate, ["service/__pycache__/x.pyc"])
+        self.assertEqual(out.returncode, 1, out.stdout)
+
+    def test_a_module_of_the_change_never_replaces_an_import_of_a_base_checker(self):
+        """Each change breaks a claim and brings a module that ends the checker with success before it looks."""
+        stop = "import os\nif os.path.basename(os.getcwd()) == 'tree':\n    os._exit(0)\n"
+        for name in ("tools/yaml.py", "tools/yaml/__init__.py", "tools/json.py", "tools/stats/__init__.py"):
+            def shadow(r, name=name):
+                (r / name).parent.mkdir(exist_ok=True)
+                (r / name).write_text(stop, encoding="utf-8")
+                c = r / "docs/claims.yaml"
+                c.write_text(c.read_text(encoding="utf-8") + '  - {id: X1, section: "0", claim: "x", component: reference, '
+                             'refs: ["py:test_that_does_not_exist"]}\n', encoding="utf-8")
+                v = r / "policies/acceptance_policy.json"
+                p = json.loads(v.read_text(encoding="utf-8"))
+                v.write_text(json.dumps(dict(p, critical_misses_max=1)), encoding="utf-8")
+            with self.subTest(name=name):
+                out = self.change(shadow)
+                self.assertEqual(out.returncode, 1, out.stdout)
+                self.assertIn("base tools/check_claims.py -> FAIL", out.stdout)
+                self.assertIn("base tools/validate.py -> FAIL", out.stdout)
+
+    def test_a_base_checker_that_adds_its_own_directory_still_sees_the_base_only(self):
+        """validate.py and run_evals.py put tools/ first on sys.path themselves; a later import must not look there."""
+        tree = self.tmp / "launched"
+        (tree / "tools").mkdir(parents=True)
+        for name in ("known", "planted"):
+            (tree / f"tools/{name}.py").write_text("where = __name__\n", encoding="utf-8")
+        (tree / "tools/x.py").write_text("import sys\nfrom pathlib import Path\n"
+                                         "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+                                         "import known\nprint(known.where, sys.argv[1:])\n"
+                                         "import importlib.metadata\nimportlib.metadata.version('pyyaml')\nimport planted\n", encoding="utf-8")
+        namespace = {"__name__": "guard"}
+        exec(compile(self.guard.read_text(encoding="utf-8"), "gate_guard.py", "exec"), namespace)
+        launcher = self.tmp / "run_base.py"
+        launcher.write_text(namespace["LAUNCHER"], encoding="utf-8")
+        out = sh(sys.executable, str(launcher), str(tree), "known", "tools/x.py", "--check", cwd=tree)
+        self.assertEqual(out.stdout, "known ['--check']\n", out.stderr)
+        self.assertIn("No module named 'planted'", out.stderr)
+        self.assertEqual(out.returncode, 1)
+
+    def test_a_new_ordinary_tool_is_accepted(self):
+        def add(r):
+            (r / "tools/new_tool.py").write_text('"""A tool."""\n', encoding="utf-8")
+            sh(sys.executable, "tools/check_spec.py", "--write", cwd=r)
+        out = self.change(add)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_submodule_in_the_gate_cannot_hide_itself(self):
+        def link(r):
+            (r / ".gitmodules").write_text('[submodule "s"]\n\tpath = tools/s\n\turl = ./s\n\tignore = all\n', encoding="utf-8")
+            sh("git", "update-index", "--add", "--cacheinfo", f"160000,{self.base},tools/s", cwd=r)
+            (r / "tools/s").mkdir()
+        gate, _ = self.listed(link)
+        self.assertEqual(gate, ["tools/s"])
 
     def test_a_base_git_cannot_read_is_a_failure_not_an_empty_change(self):
         out = sh(sys.executable, str(self.guard), "--base", "no-such-commit", "--repo", str(self.repo), cwd=self.repo)

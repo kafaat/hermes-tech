@@ -317,6 +317,13 @@ class TestWorkflowGuardBase(unittest.TestCase):
             self.assertIn('base="${{ steps.base.outputs.base }}"', run)
             self.assertNotIn("github.event", run)
 
+    def test_the_guard_that_runs_code_of_the_change_is_the_last_step(self):
+        """gate_guard executes the change's matchers and tests (28.51), so every other guard has finished before it."""
+        program = re.compile(r'^\s*python3 "\$RUNNER_TEMP/(\w+)\.py"', re.M)
+        started = [program.findall(s.get("run", "")) for s in self.STEPS]
+        self.assertEqual([names for names in started if names], [["test_guard"], ["single_writer_guard"], ["gate_guard"]])
+        self.assertEqual(started[-1], ["gate_guard"])
+
 
 if __name__ == "__main__":
     unittest.main()

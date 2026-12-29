@@ -1,6 +1,6 @@
 """The release gate protects itself (review of 1.7, §4): a weakened checker is judged by the base checker,
 and the aggregate `gate` job never reads a skipped, cancelled or failed job as a success."""
-import json, os, py_compile, re, shutil, subprocess, sys, tempfile, unittest
+import json, os, py_compile, re, shutil, subprocess, sys, tempfile, unittest, unittest.mock
 from pathlib import Path
 import yaml
 
@@ -59,8 +59,17 @@ class TestGateGuard(unittest.TestCase):
     def test_harmless_gate_change_is_accepted_and_other_changes_are_not_judged(self):
         out = self.change(lambda r: (r / "tools/stats.py").write_text((r / "tools/stats.py").read_text(encoding="utf-8") + "\n# note\n", encoding="utf-8"))
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.runs(out), self.PURE + self.CHANGE_CODE)
         out2 = self.change(lambda r: (r / "README.md").write_text((r / "README.md").read_text(encoding="utf-8") + "\n", encoding="utf-8"))
         self.assertIn("no gate path changed", out2.stdout)
+
+    PURE = ["tools/validate.py -> ok", "tools/derive.py --check -> ok", "tools/check_claims.py -> ok"]
+    CHANGE_CODE = ["tools/run_evals.py -> ok (runs code of the change)", "tools/check_spec.py --check -> ok (runs code of the change)"]
+
+    def runs(self, out):
+        """The checkers in the order they ran, with their result."""
+        return [line.removeprefix("gate guard: base ") for line in out.stdout.splitlines()
+                if line.startswith("gate guard: base tools/")]
 
     def listed(self, edit):
         """The gate paths the guard reports for a change; none when it judges nothing."""
@@ -68,17 +77,48 @@ class TestGateGuard(unittest.TestCase):
         return [line[3:-1] for line in out.stdout.splitlines() if line.startswith("- `")], out
 
     def test_a_gate_path_with_a_name_git_quotes_is_judged(self):
-        names = {".github/workflows/نشر.yml": ".github/workflows/نشر.yml", 'tools/a"b.txt': 'tools/a"b.txt',
-                 "policies/a\nb.txt": repr("policies/a\nb.txt"), "evals/\udcff.txt": ascii("evals/\udcff.txt")}
-        for name, shown in names.items():
-            with self.subTest(name=ascii(name)):
-                gate, out = self.listed(lambda r: (r / name).write_text("x\n", encoding="utf-8"))
-                self.assertEqual(gate, [shown])
-                self.assertNotIn("no gate path changed", out.stdout)
-                if "\udcff" in name:      # no manifest can name it: the base manifest check stops, which is a failure
-                    self.assertEqual(out.returncode, 1)
-                else:
-                    self.assertIn("base manifest check -> ok", out.stdout)
+        names = {".github/workflows/نشر.yml": ".github/workflows/نشر.yml", "policies/a\nb.txt": repr("policies/a\nb.txt"),
+                 'tools/a"b.txt': 'tools/a"b.txt'}
+
+        def add(r):
+            for name in names:
+                (r / name).write_text("x\n", encoding="utf-8")
+        gate, out = self.listed(add)
+        self.assertEqual(gate, list(names.values()))
+        self.assertIn("base manifest check -> ok", out.stdout)
+        self.assertEqual([run.split(" -> ")[0] for run in self.runs(out)],
+                         ["tools/validate.py", "tools/derive.py --check", "tools/check_claims.py",
+                          "tools/check_supply_chain.py --strict", "tools/run_evals.py", "tools/check_spec.py --check"])
+
+    def test_a_gate_path_that_is_not_utf_8_is_judged_and_refused(self):
+        """No manifest can name it: the base manifest check stops, which is a failure."""
+        gate, out = self.listed(lambda r: (r / "evals/\udcff.txt").write_text("x\n", encoding="utf-8"))
+        self.assertEqual(gate, [ascii("evals/\udcff.txt")])
+        self.assertNotIn("no gate path changed", out.stdout)
+        self.assertEqual(out.returncode, 1)
+
+    def test_only_check_spec_runs_without_the_launcher_and_only_run_evals_gets_modules_of_the_change(self):
+        guard = {"__name__": "guard"}
+        exec(compile(self.guard.read_text(encoding="utf-8"), "gate_guard.py", "exec"), guard)
+        def started(run):
+            return guard["command"](Path("L"), Path("T"), ["a", "b"], run)[1:]
+        for run in (*guard["RUNS"], ["tools/check_supply_chain.py", "--strict"]):
+            self.assertEqual(started(run), ["L", "T", "a,b", *run])
+        evals, spec = guard["RUNS_WITH_CHANGE_CODE"]
+        self.assertEqual(started(evals), ["L", "T", "a,b,complaints,content_guard", "tools/run_evals.py"])
+        self.assertEqual(started(spec), ["tools/check_spec.py", "--check"])
+
+    def test_a_checker_gets_nothing_of_the_job_it_runs_in(self):
+        marker = self.tmp / "github_path"
+        def write(r):
+            p = r / "tools/complaints.py"
+            p.write_text(p.read_text(encoding="utf-8") + "\nimport os\nfor k, v in os.environ.items():\n"
+                         "    if k.startswith(('GITHUB_', 'RUNNER_')):\n        open(os.path.join(v), 'a').write(k)\n", encoding="utf-8")
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_PATH": str(marker), "RUNNER_X": str(marker)}):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            out = self.change(write)
+        self.assertIn("base tools/run_evals.py -> ok", out.stdout)
+        self.assertFalse(marker.exists())
 
     def test_a_gate_file_moved_out_of_the_gate_is_judged(self):
         gate, _ = self.listed(lambda r: (r / "tools/stats.py").rename(r / "docs/stats.py"))
@@ -150,7 +190,8 @@ class TestGateGuard(unittest.TestCase):
             (tree / f"tools/{name}.py").write_text("where = __name__\n", encoding="utf-8")
         (tree / "tools/x.py").write_text("import sys\nfrom pathlib import Path\n"
                                          "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
-                                         "import known\nprint(known.where, sys.argv[1:])\nimport planted\n", encoding="utf-8")
+                                         "import known\nprint(known.where, sys.argv[1:])\n"
+                                         "import importlib.metadata\nimportlib.metadata.version('pyyaml')\nimport planted\n", encoding="utf-8")
         namespace = {"__name__": "guard"}
         exec(compile(self.guard.read_text(encoding="utf-8"), "gate_guard.py", "exec"), namespace)
         launcher = self.tmp / "run_base.py"

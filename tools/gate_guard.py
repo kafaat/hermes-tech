@@ -37,6 +37,8 @@ names = names.split(",")
 
 
 class BaseOnly:
+    find_distributions = importlib.machinery.PathFinder.find_distributions   # package versions: data, not code
+
     @staticmethod
     def find_spec(name, path=None, target=None):
         if path is None and name in names:
@@ -81,6 +83,13 @@ def changed_files(base: str, repo: Path) -> list[str]:
 def shown(path: str) -> str:
     """A name with a line break or a byte that is not UTF-8 can neither add a line to the report nor stop it."""
     return path if path.isprintable() else ascii(path)
+
+
+def command(launcher: Path, tree: Path, base_modules: list[str], run: list[str]) -> list[str]:
+    """check_spec runs plainly, because it imports the change's tests; every other checker runs through the launcher."""
+    if run[0] == "tools/check_spec.py":
+        return [sys.executable, *run]
+    return [sys.executable, str(launcher), str(tree), ",".join([*base_modules, *CHANGE_CODE.get(run[0], ())]), *run]
 
 
 def main():
@@ -131,11 +140,10 @@ def main():
         launcher = tmp / "launcher" / "run_base.py"
         launcher.parent.mkdir()
         launcher.write_text(LAUNCHER, encoding="utf-8")
+        # a checker needs nothing of the job it runs in: not its files for later steps, nor its summary
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "RUNNER_"))}
         for r in runs:
-            names = ",".join([*base_modules, *CHANGE_CODE.get(r[0], ())])
-            isolated = r[0] != "tools/check_spec.py"
-            cmd = [str(launcher), str(tree), names, *r] if isolated else r
-            p = subprocess.run([sys.executable, *cmd], cwd=tree, capture_output=True, text=True)
+            p = subprocess.run(command(launcher, tree, base_modules, r), cwd=tree, env=env, capture_output=True, text=True)
             status = "ok" if p.returncode == 0 else "FAIL"
             note = " (runs code of the change)" if r in RUNS_WITH_CHANGE_CODE else ""
             print(f"gate guard: base {' '.join(r)} -> {status}{note}")

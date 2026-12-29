@@ -111,7 +111,69 @@ class TestGateGuard(unittest.TestCase):
         gate, out = self.listed(compiled)
         self.assertEqual(len(gate), 1, out.stdout)
         self.assertIn("base tools/validate.py -> ok", out.stdout)
+        self.assertEqual(out.returncode, 1, "a file no manifest can name is refused")
+        self.assertIn("gate guard: FAILED (1): __pycache__", out.stdout)
+
+    def test_a_cache_file_outside_the_gate_is_refused_too(self):
+        def cached(r):
+            (r / "service/__pycache__").mkdir(exist_ok=True)
+            (r / "service/__pycache__/x.pyc").write_text("x\n", encoding="utf-8")
+            sh("git", "add", "-f", "service/__pycache__/x.pyc", cwd=r)
+        gate, out = self.listed(cached)
+        self.assertEqual(gate, ["service/__pycache__/x.pyc"])
+        self.assertEqual(out.returncode, 1, out.stdout)
+
+    def test_a_module_of_the_change_never_replaces_an_import_of_a_base_checker(self):
+        """Each change breaks a claim and brings a module that ends the checker with success before it looks."""
+        stop = "import os\nif os.path.basename(os.getcwd()) == 'tree':\n    os._exit(0)\n"
+        for name in ("tools/yaml.py", "tools/yaml/__init__.py", "tools/json.py", "tools/stats/__init__.py"):
+            def shadow(r, name=name):
+                (r / name).parent.mkdir(exist_ok=True)
+                (r / name).write_text(stop, encoding="utf-8")
+                c = r / "docs/claims.yaml"
+                c.write_text(c.read_text(encoding="utf-8") + '  - {id: X1, section: "0", claim: "x", component: reference, '
+                             'refs: ["py:test_that_does_not_exist"]}\n', encoding="utf-8")
+                v = r / "policies/acceptance_policy.json"
+                p = json.loads(v.read_text(encoding="utf-8"))
+                v.write_text(json.dumps(dict(p, critical_misses_max=1)), encoding="utf-8")
+            with self.subTest(name=name):
+                out = self.change(shadow)
+                self.assertEqual(out.returncode, 1, out.stdout)
+                self.assertIn("base tools/check_claims.py -> FAIL", out.stdout)
+                self.assertIn("base tools/validate.py -> FAIL", out.stdout)
+
+    def test_a_base_checker_that_adds_its_own_directory_still_sees_the_base_only(self):
+        """validate.py and run_evals.py put tools/ first on sys.path themselves; a later import must not look there."""
+        tree = self.tmp / "launched"
+        (tree / "tools").mkdir(parents=True)
+        for name in ("known", "planted"):
+            (tree / f"tools/{name}.py").write_text("where = __name__\n", encoding="utf-8")
+        (tree / "tools/x.py").write_text("import sys\nfrom pathlib import Path\n"
+                                         "sys.path.insert(0, str(Path(__file__).resolve().parent))\n"
+                                         "import known\nprint(known.where, sys.argv[1:])\nimport planted\n", encoding="utf-8")
+        namespace = {"__name__": "guard"}
+        exec(compile(self.guard.read_text(encoding="utf-8"), "gate_guard.py", "exec"), namespace)
+        launcher = self.tmp / "run_base.py"
+        launcher.write_text(namespace["LAUNCHER"], encoding="utf-8")
+        out = sh(sys.executable, str(launcher), str(tree), "known", "tools/x.py", "--check", cwd=tree)
+        self.assertEqual(out.stdout, "known ['--check']\n", out.stderr)
+        self.assertIn("No module named 'planted'", out.stderr)
+        self.assertEqual(out.returncode, 1)
+
+    def test_a_new_ordinary_tool_is_accepted(self):
+        def add(r):
+            (r / "tools/new_tool.py").write_text('"""A tool."""\n', encoding="utf-8")
+            sh(sys.executable, "tools/check_spec.py", "--write", cwd=r)
+        out = self.change(add)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_submodule_in_the_gate_cannot_hide_itself(self):
+        def link(r):
+            (r / ".gitmodules").write_text('[submodule "s"]\n\tpath = tools/s\n\turl = ./s\n\tignore = all\n', encoding="utf-8")
+            sh("git", "update-index", "--add", "--cacheinfo", f"160000,{self.base},tools/s", cwd=r)
+            (r / "tools/s").mkdir()
+        gate, _ = self.listed(link)
+        self.assertEqual(gate, ["tools/s"])
 
     def test_a_base_git_cannot_read_is_a_failure_not_an_empty_change(self):
         out = sh(sys.executable, str(self.guard), "--base", "no-such-commit", "--repo", str(self.repo), cwd=self.repo)
